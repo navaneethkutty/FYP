@@ -145,15 +145,49 @@ Section 2 in full, including the baseline comparison and Monte Carlo
 robustness study.
 
 ### B. Numerical Validation
-Compares the floating-point Python reference against the fixed-point FPGA
-implementation:
-- **Mean Absolute Error (MAE)** between float and fixed-point z-scores,
-  tick-by-tick, over the benchmark window.
+
+**Gold-standard reference (resolved): plain Python, double precision
+(NumPy `float64`), is the ground-truth implementation.** Not because
+Python is "the best language" in the abstract, but because it's the
+one already anchoring the offline strategy validation (the cointegration
+test via `statsmodels`, the OU fit, the Monte Carlo study, all in
+Section 2) — reusing the same language and precision class for the
+reference online-inference implementation keeps one continuous, auditable
+chain from calibration through reference signal generation, rather than
+re-deriving the same math a second time in a different language just to
+call it "truth."
+
+This gives a clear **validation hierarchy**, not five equally-weighted
+parallel implementations:
+
+1. **Python (double precision, NumPy) — the reference.** Everything else
+   is validated against this, not against each other.
+2. **Python/Numba, C++ (`double`), Julia (`Float64`)** — all IEEE-754
+   double precision, so these are expected to match the reference
+   *near-exactly*. Any nontrivial divergence here is itself worth
+   reporting and explaining (e.g., compiler fast-math flags reordering
+   floating-point operations, or differing transcendental-function
+   implementations across math libraries) — disable fast-math flags for
+   this comparison specifically, since the point is to confirm these
+   implementations compute the *same* thing, not a faster approximation
+   of it. Note that Python/Numba is also one of the five *benchmarked*
+   implementations in Part C — since Numba JIT-compiles without reducing
+   precision, its agreement with the plain-Python reference is a free
+   sanity check on the Numba implementation itself, not just a
+   fixed-point-vs-float comparison.
+3. **Vitis HLS and RTL (Q8.24 fixed-point)** — expected to show a real,
+   quantifiable deviation from the double-precision reference. This is
+   exactly what the metrics below exist to characterize, not something to
+   treat as a bug:
+
+- **Mean Absolute Error (MAE)** between the double-precision reference
+  z-score and the fixed-point z-score, tick-by-tick, over the benchmark
+  window.
 - **Maximum Error** (worst-case single-tick deviation) — matters more than
   MAE since a single wrong signal near a threshold boundary flips a trade
   decision.
 - **Signal Agreement (%)** — fraction of ticks where the discrete FSM
-  state matches between float and fixed-point implementations.
+  state matches between the reference and the fixed-point implementation.
 
 This requires a real, reproducible fixed-point z-score value on the FPGA
 side (Section 4), not a threshold-compare shortcut.
@@ -183,25 +217,59 @@ resolving it.
 
 ## 4. Hardware Arithmetic Specification — Z-Score Datapath
 
-**Fixed-point format:** Q24.8 (32-bit signed) remains the format for price,
-spread, and the OU prediction/residual — chosen for BTC's integer-range
-coverage (BTC's dollar value alone needs ~17 integer bits, which Q16.16's
-16 integer bits cannot cover without rescaling).
+### 4.0 Spread Definition — RESOLVED: Log-Price Spread
 
-**On the recurring "Q16.16" suggestion (this is the second review pass
-proposing it — worth resolving explicitly rather than re-litigating each
-time):** Q16.16 cannot represent raw BTC price directly (max ~65,535 with
-16 integer bits), so it is *not* a drop-in global replacement for Q24.8.
-It becomes plausible only for the **internal z-score/variance branch
-specifically**, and only if the spread itself is defined in a
-small-magnitude form (e.g., a **log-price spread**, `log(P_BTC) −
-β·log(P_ETH)`, which is typically O(0.01–1)) rather than a raw price
-difference (which is typically O(100–10,000) and would still overflow
-Q16.16's integer range). **This is an unresolved design decision, not
-something to guess at:** whether the spread is raw-price or log-price
-changes what Q-format is actually appropriate for the z-score branch.
-Resolve this empirically (Section 4.2 below) rather than picking a format
-first and hoping it fits.
+**Locked decision: the spread is `log(P_BTC) − β·log(P_ETH)`, not a raw
+price difference.** This was the single biggest open item and it's now
+resolved for three compounding reasons, not just preference:
+
+1. **It's what the cointegration methodology is actually built around.**
+   Engle-Granger/ADF on a pair with very different absolute price levels
+   (BTC ~$30K-100K vs. ETH ~$1K-5K) is conventionally run on log-prices,
+   since it's the *price ratio* (equivalently, the log-price spread) that
+   is expected to be stationary, not the raw dollar difference, which
+   trivially grows over a 2-month window purely from BTC's price
+   appreciating.
+2. **It fixes the Q-format ambiguity properly rather than by guesswork.**
+   `log(P_BTC) ≈ ln(50,000) ≈ 10.8`, `log(P_ETH) ≈ ln(3,000) ≈ 8.0` — small
+   integer range regardless of how much BTC's price grows. The residual
+   spread (the stationary component after the cointegrating regression)
+   is small and roughly zero-centered, which is exactly the numerical
+   property the OU/variance/z-score branch wants.
+3. **It costs nothing in FPGA complexity.** The log transform happens
+   **once, offline, in double precision**, during the same preprocessing
+   pass that already converts raw price to fixed-point (Section 7.1). The
+   FPGA never computes `log()` or `exp()` — it only ever ingests
+   already-log-transformed, already-quantized values, exactly like it
+   already does for raw price. Adopting log-spread does not add a single
+   transcendental-function block to the RTL.
+
+**Resulting fixed-point format — Q8.24, not Q24.8 or Q16.16 (superseding
+both earlier candidates):**
+- Preserving the original price's relative resolution (~$0.01 on a
+  $50,000 price ≈ 2×10⁻⁷ relative precision) in log-space requires
+  `d(log p) ≈ dp/p`, i.e., roughly 23–24 fractional bits — this is where
+  the earlier Q16.16/Q24.8 debate was actually unresolvable: neither
+  format's fractional width was chosen with this constraint in mind.
+- **8 integer bits** comfortably covers the ln-price range (~8–11, with
+  margin for volatility) and the log-price spread itself (small, bounded).
+- **24 fractional bits** preserves the original price's relative
+  resolution through the log transform.
+- This applies uniformly to log-price ticks, spread, OU prediction,
+  residual, variance, and z-score — one format for the entire on-chip
+  pipeline, no format conversion needed between stages (unlike the earlier
+  Q24.8-with-a-narrower-z-score-branch idea, which is now unnecessary).
+- **Still not final without evidence:** Section 4.2's empirical validation
+  (real max spread/residual/variance/z across all three market regimes)
+  needs to confirm 8/24 is the right split rather than, e.g., 4/28 — this
+  is a strong starting point derived from the precision requirement above,
+  not a guess, but it's still a hypothesis to check against real data, not
+  a closed decision.
+- **Raw price itself stays Q24.8** for the offline preprocessing/backtest
+  path only (it's the input to computing the log transform and is never
+  touched by the FPGA fabric directly) — there is no longer a "shared
+  global format across raw price and the compute pipeline" requirement,
+  since the compute pipeline operates entirely in log-space.
 
 ### 4.1 Datapath (bit-growth handling, sqrt, divide-avoidance)
 - **Squaring for variance (residual²):** produces a wider intermediate
@@ -238,12 +306,15 @@ Then demonstrate, with these real numbers:
   is 2.0 and quantization error is 0.001, that's clearly fine; if
   quantization error approaches the exit-threshold gap, that's a real
   problem to report, not hide).
-- The chosen Q-format (Q24.8 throughout, or Q24.8 for price/spread with a
-  narrower format for the z-score branch specifically) is evidence-based.
+- The chosen Q8.24 format (Section 4.0) is evidence-based, not assumed —
+  and if real data shows the 8/24 split needs adjusting (e.g., a volatility
+  regime pushes the log-spread wider than expected, or 24 fractional bits
+  is more precision than the strategy's threshold spacing actually needs),
+  that adjustment is made here, from evidence.
 
-This measurement directly answers the Q16.16-vs-Q24.8 question with data
-rather than a priori argument, and doubles as an input to Section 4.3's
-design-space exploration.
+This measurement confirms the Q8.24 hypothesis from Section 4.0 with real
+data rather than leaving it as a priori argument, and doubles as an input
+to Section 4.3's design-space exploration.
 
 ### 4.3 Hardware Design Space Exploration (New)
 A small, explicit trade-off study — even 2–3 configurations is enough to
@@ -339,11 +410,11 @@ control each approach gives over the final resource/latency trade-off).
   5. Interleave/merge BTC and ETH streams by timestamp.
   6. Pack each tick into a 9-byte (72-bit) record: `[symbol_id: 1b]
      [price_fixed_point: 32b][timestamp_relative: 32b]` (padded).
-- **Spread definition — still open (see Section 4):** raw price difference
-  vs. log-price spread. This choice affects the z-score branch's Q-format
-  (Section 4.2) and should be settled during the offline strategy
-  validation (Section 2), since the cointegration test itself is typically
-  run on whichever spread definition is chosen.
+- **Spread definition — RESOLVED (Section 4.0): log-price spread**
+  (`log(P_BTC) − β·log(P_ETH)`), computed offline in double precision as
+  part of the same preprocessing pass, then quantized to Q8.24 for the
+  FPGA. The FPGA never computes `log()`/`exp()` — it ingests already-
+  transformed, already-quantized log-price ticks.
 - **On-chip storage:** Nexys A7 has only ~613 KB of block RAM — full
   2-month history won't fit. Fallback: fixed, reproducible downsampled
   benchmark window(s) — now **three** per Section 3's multi-regime
@@ -472,8 +543,9 @@ Signal Out
 ### Immediate next step
 Stage 1 RTL (register banks + staleness comparator) with assertions,
 in parallel with the offline strategy validation (Section 2) needed to
-produce real θ/μ/σ/β/threshold values and resolve the raw-vs-log spread
-question.
+produce real θ/μ/σ/β/threshold values (spread definition and Q8.24 format
+are now resolved — Section 4.0 — pending only the empirical confirmation
+in Section 4.2).
 
 ---
 
@@ -600,13 +672,17 @@ C. Performance Benchmark — cross-platform: latency (same reference point:
 
 DATA: Two months of Binance tick data for BTC/USDT and ETH/USDT (raw CSV:
 Trade ID, Price, Quantity, Quote Quantity, Trade Time, Buyer Maker Flag,
-Best Match Flag). Preprocessed offline into Q24.8 fixed-point price,
-relative ms timestamps, symbol-interleaved, packed into 9-byte binary
-records. UNRESOLVED DESIGN DECISION: spread defined as raw price
-difference vs. log-price spread — affects which Q-format is valid for the
-z-score branch (see arithmetic notes below) — decide during strategy
-validation, since the cointegration test runs on whichever definition is
-chosen. Nexys A7 BRAM (~613KB) can't hold 2 months, so THREE fixed,
+Best Match Flag). Preprocessed offline into Q24.8 fixed-point RAW price
+(used only for preprocessing/backtesting, never touches the FPGA
+directly), relative ms timestamps, symbol-interleaved, packed into 9-byte
+binary records. SPREAD DEFINITION — RESOLVED: log-price spread
+(`log(P_BTC) - β·log(P_ETH)`), computed offline in double precision
+(same pass that already does the fixed-point conversion), then quantized
+to Q8.24 (8 integer / 24 fractional bits — chosen to preserve the
+original price's relative resolution through the log transform) for the
+FPGA. The FPGA never computes log()/exp() — only ingests already-
+transformed, already-quantized log-price ticks; this costs zero added
+FPGA complexity. Nexys A7 BRAM (~613KB) can't hold 2 months, so THREE fixed,
 reproducible downsampled windows (high-vol/low-vol/full) are used across
 ALL FIVE implementations, replayed from BRAM (or DDR2/MIG, stretch goal) —
 I/O and dataset loading are OUT of the latency comparison.
@@ -624,8 +700,9 @@ LOCKED ARCHITECTURE DECISIONS:
    Monte Carlo study above.
 
 3. OU MODEL: Offline calibration, online inference ONLY. θ, μ, σ, β
-   estimated offline (AR(1)/MLE, validated via Monte Carlo), loaded as
-   Q24.8 fixed-point constants. FPGA never re-fits online.
+   estimated offline (AR(1)/MLE on the log-price spread, validated via
+   Monte Carlo), loaded as Q8.24 fixed-point constants. FPGA never re-fits
+   online.
 
 4. ROBUST VARIANCE — "Clipped EWMA Variance" / "OU Mean-Reversion with
    Robust Variance Estimation." NOT "jump-aware"/"jump-infused" (not a
@@ -646,17 +723,21 @@ LOCKED ARCHITECTURE DECISIONS:
    or 1-step Newton-Raphson refinement) to get std_dev from variance; a
    RECIPROCAL LUT on std_dev (not a hardware divider); z = residual *
    reciprocal(std_dev); saturate to a defined range (e.g. ±8.0) before
-   threshold comparison. FIXED-POINT FORMAT: Q24.8 globally for price/
-   spread (Q16.16 does NOT fit raw BTC price directly — max ~65,535 with
-   16 integer bits — so it is not a blind global replacement). A narrower
-   format MAY be appropriate specifically for the z-score/variance branch
-   IF the spread is log-price-based (small magnitude) — this must be
-   decided empirically (measure actual max spread/residual/variance/
-   z-score across all three market regimes, confirm no overflow, confirm
-   quantization error is small relative to threshold spacing) rather than
-   assumed, and validated via a small hardware design-space exploration
-   (2-3 sqrt-method configs, 2-3 precision configs, reporting latency/LUT/
-   DSP/MAE trade-offs) reusing the same parameterizable Stage 3 RTL module.
+   threshold comparison. FIXED-POINT FORMAT — RESOLVED: Q8.24 (8 integer /
+   24 fractional bits, 32-bit signed) uniformly across log-price ticks,
+   spread, OU prediction, residual, variance, and z-score — one format for
+   the whole on-chip pipeline (no format conversion between stages).
+   Chosen because the log-price spread has small magnitude (regardless of
+   BTC's price level) but needs ~24 fractional bits to preserve the
+   original price's relative resolution through the log transform (raw
+   price stays Q24.8, but only in the offline preprocessing path, never on
+   the FPGA). Still needs empirical confirmation (measure actual max
+   spread/residual/variance/z-score across all three market regimes,
+   confirm no overflow, confirm quantization error is small relative to
+   threshold spacing) and a small hardware design-space exploration (2-3
+   sqrt-method configs, 2-3 precision configs near Q8.24, reporting
+   latency/LUT/DSP/MAE trade-offs) reusing the same parameterizable Stage 3
+   RTL module.
 
 6. SIGNAL GENERATOR: Six states, position-aware FSM (FLAT/LONG/SHORT).
    ENTER_LONG (z < -entry_thr AND position==FLAT), ENTER_SHORT (z >
@@ -707,17 +788,33 @@ LOCKED ARCHITECTURE DECISIONS:
     market data ingestion → order execution engine → multi-asset
     arbitrage.
 
+15. GOLD-STANDARD REFERENCE — RESOLVED: plain Python, double precision
+    (NumPy float64), is the ground-truth implementation, chosen because it
+    already anchors the offline strategy validation (item A above) — reuse
+    the same language/precision class for the reference online-inference
+    implementation rather than re-deriving the math in a second language.
+    Validation hierarchy: Python (double, reference) → {Python/Numba, C++
+    double, Julia Float64} expected near-exact agreement (same precision
+    class; disable compiler fast-math flags for this comparison; any
+    nontrivial divergence is itself reportable, not just noise) → {Vitis
+    HLS, RTL} (Q8.24 fixed-point) expected to show the real, quantifiable
+    deviation that MAE/max-error/signal-agreement (item B above) exists to
+    characterize. Python/Numba is both the reference-adjacent sanity check
+    AND one of the five benchmarked implementations in item C.
+
 TARGET: Nexys A7 board, XC7A100T (Artix-7) FPGA, SystemVerilog RTL,
 synthesized/verified in Vivado.
 
 CURRENT STATUS: Full architecture locked as above, including strategy
 validation plan (with baseline comparison + Monte Carlo), numerical
-validation plan, z-score hardware datapath, and multi-regime evaluation
-structure. Open/unresolved: (a) raw-vs-log spread definition, (b) real
-θ/μ/σ/β/threshold values pending the offline strategy validation run, (c)
-final Q-format for the z-score branch pending empirical measurement, (d)
-BRAM-vs-DDR2 decision given three regime datasets now needed instead of
-one. Next step: run offline strategy validation (cointegration, OU fit,
+validation plan with gold-standard reference hierarchy, resolved log-price
+spread definition + Q8.24 format, and multi-regime evaluation structure.
+Open/unresolved: (a) real θ/μ/σ/β/threshold values pending the offline
+strategy validation run, (b) final confirmation that Q8.24 is the right
+split pending empirical measurement (Section 4.2) — not whether to use
+Q8.24 at all, that's resolved, only its exact bit split, (c) BRAM-vs-DDR2
+decision given three regime datasets now needed instead of one. Next step:
+run offline strategy validation (cointegration, OU fit,
 half-life, baseline comparison, threshold backtest, Monte Carlo
 robustness) in parallel with Stage 1 RTL (register banks + staleness
 comparator, with assertions and a standalone testbench) using placeholder
@@ -727,12 +824,10 @@ constants until the offline work completes.
 ---
 
 ## 15. Open Items Still Needing Your Input
-- Decide raw-price vs. log-price spread definition — affects the
-  cointegration test setup, the OU fit, and which Q-format is valid for
-  the z-score branch. This is now blocking more downstream decisions than
-  before, so it's the highest-priority open item.
-- Run the offline cointegration test + OU fit + half-life calc to get
-  concrete θ, μ, σ, β.
+- **Resolved this round:** spread definition (log-price) and working
+  Q-format (Q8.24) — no longer open items, see Section 4.0.
+- Run the offline cointegration test + OU fit + half-life calc (now on the
+  log-price spread) to get concrete θ, μ, σ, β.
 - Run the baseline comparison (rolling z-score / MA) — cheap, do this
   alongside the OU fit since it reuses the same backtest harness.
 - Run the offline threshold backtest + sensitivity analysis + Monte Carlo
@@ -744,6 +839,13 @@ constants until the offline work completes.
 - Decide BRAM-only vs. DDR2/MIG given three regime datasets are now
   needed — this makes the DDR2 stretch goal more attractive than before,
   worth revisiting given the added storage pressure.
+- Confirm the Q8.24 split (8/24) against real measured spread/residual/
+  variance/z-score magnitudes (Section 4.2) — the format itself is
+  resolved, only the exact integer/fractional split needs a real-data check.
+- When implementing the C++/Julia reference-agreement comparison
+  (Section 3B item 2), explicitly disable compiler fast-math/`-ffast-math`
+  style flags so the comparison actually tests numerical equivalence
+  rather than a faster, reordered approximation.
 - Decide how much of Section 4.3's hardware design-space exploration is
   in scope given your timeline — it's valuable but is genuinely additional
   RTL work (2-3 synthesized variants), not just documentation, and should
