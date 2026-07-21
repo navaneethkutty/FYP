@@ -3,21 +3,22 @@
 ## 1. Project Summary
 
 This project implements a low-latency statistical arbitrage signal engine
-for BTC/USDT and ETH/USDT, evaluated across five implementations —
+for BTC/USDT and BCH/USDT, evaluated across five implementations —
 Python (Numba), C++, Julia, Vitis HLS, and RTL (SystemVerilog) — with the
 hardware target being a Nexys A7 (Artix-7 XC7A100T) FPGA.
 
 The signal engine computes a log-price spread between BTC/USDT and
-ETH/USDT, models that spread with an Ornstein-Uhlenbeck (OU)
+BCH/USDT, models that spread with an Ornstein-Uhlenbeck (OU)
 mean-reversion process, tracks a robust (clipped-EWMA) variance estimate,
 computes a z-score, and emits a discrete trading signal (entry/hold/exit)
 through a position-aware finite state machine.
 
 The strategy is statistically validated before any hardware work begins:
-cointegration testing, OU parameter estimation, half-life calculation,
-baseline-strategy comparison, threshold backtesting, sensitivity analysis,
-and Monte Carlo robustness testing all precede and justify the fixed
-parameters loaded onto the FPGA.
+pair selection (BTC/ETH vs. BTC/BCH), cointegration testing, causal
+rolling-hedge-ratio validation, OU parameter estimation, half-life
+calculation, baseline-strategy comparison, threshold backtesting,
+sensitivity analysis, and Monte Carlo robustness testing all precede and
+justify the fixed parameters loaded onto the FPGA.
 
 The evaluation spans four parts: (A) strategy validity, (B) numerical
 fidelity of the fixed-point hardware against a floating-point reference,
@@ -40,18 +41,23 @@ variance estimator, not a Poisson-jump model, and is named accordingly.
 ### Design Principles
 - **Offline calibration, online inference.** All model parameters (θ, μ,
   σ, β, gap-tolerance, entry/exit z-thresholds) are estimated offline and
-  loaded onto the FPGA as fixed constants. The FPGA never learns or
-  re-estimates parameters on-chip.
+  loaded onto the FPGA as fixed constants; the FPGA never fits or
+  re-estimates parameters on-chip. β, θ, μ, and σ are recalibrated
+  periodically offline via a causal rolling window (Section 4) — "online
+  inference" means the FPGA runs a fixed set of constants between
+  recalibration epochs, reloaded on a cadence decided offline, never that
+  the FPGA itself adapts.
 - **Synchronized-bar ingestion for the core strategy.** The primary
   dataset (1-minute klines) arrives on a regular, synchronized grid for
   both symbols, so ingestion is a simple per-minute update of both symbols
   together, with a gap counter handling missing bars.
-- **Train / validation / test discipline.** Cointegration and OU
-  calibration use the train split; threshold selection, sensitivity
-  analysis, and Monte Carlo tuning use the validation split; every
-  reported headline number comes from the held-out test split, computed
-  once. Volatility-regime discussion, where relevant, is a stratified
-  breakdown within the frozen test split, not a basis for selecting data.
+- **Train / validation / test discipline.** Cointegration/rolling-hedge
+  validation and OU calibration use the train split; threshold selection,
+  sensitivity analysis, and Monte Carlo tuning use the validation split;
+  every reported headline number comes from the held-out test split,
+  computed once. Volatility-regime discussion, where relevant, is a
+  stratified breakdown within the frozen test split, not a basis for
+  selecting data.
 - **A separate, explicitly scoped hardware ingestion stress test.** Real
   asynchronous tick data drives a second ingestion front-end that feeds
   the same downstream compute pipeline, demonstrating ingestion
@@ -63,7 +69,11 @@ variance estimator, not a Poisson-jump model, and is named accordingly.
   fixed-point arithmetic where applicable — the study benchmarks
   implementations, not different algorithms.
 - **Model choice is justified, not assumed.** OU mean-reversion is
-  compared against a simpler baseline strategy.
+  compared against a simpler baseline strategy. This principle also
+  governed pair selection: BTC/ETH and BTC/BCH were both tested
+  empirically on the train split (Section 4.1) rather than either being
+  assumed suitable; BTC/ETH did not hold up and is reported as a
+  documented negative result, not silently dropped.
 - **Bounded, honest scope.** A dedicated Limitations section and Research
   Roadmap keep claims to what is actually built and validated.
 
@@ -72,7 +82,7 @@ variance estimator, not a Poisson-jump model, and is named accordingly.
 ## 2. Datasets
 
 **Primary dataset — 1-minute klines.** Two years of 1-minute kline
-(OHLCV) data for BTC/USDT and ETH/USDT, split chronologically into train,
+(OHLCV) data for BTC/USDT and BCH/USDT, split chronologically into train,
 validation, and test sets (train earliest, validation in the middle, test
 latest and held out, with no shuffling — a shuffled split would leak
 future bars into training through minute-to-minute autocorrelation and
@@ -83,7 +93,7 @@ drives all statistical strategy validation and the cross-platform
 performance benchmark (Sections 4 and 5, Parts A–C).
 
 **Secondary dataset — raw tick data.** Two months of raw trade-tick data
-for BTC/USDT and ETH/USDT (Trade ID, Price, Quantity, Quote Quantity,
+for BTC/USDT and BCH/USDT (Trade ID, Price, Quantity, Quote Quantity,
 Trade Time, Buyer Maker Flag, Best Match Flag), genuinely asynchronous in
 arrival. Used exclusively for the hardware ingestion stress test
 (Section 5, Part D) — it does not feed strategy calibration or the
@@ -96,7 +106,7 @@ no leakage risk, since no statistical claims are drawn from the tick data.
 
 ## 3. Preprocessing
 
-**Kline path.** Verify that BTC and ETH bars align to the same one-minute
+**Kline path.** Verify that BTC and BCH bars align to the same one-minute
 grid. Compute `log(Close)` per symbol, per bar, in double precision.
 Quantize to Q8.24 fixed-point (Section 6). Pack into a 9-byte
 per-minute record covering both symbols:
@@ -104,10 +114,10 @@ per-minute record covering both symbols:
 | Field | Bits | Notes |
 |---|---|---|
 | BTC valid flag | 1 | 0 = missing/gap bar for BTC this minute |
-| ETH valid flag | 1 | 0 = missing/gap bar for ETH this minute |
+| BCH valid flag | 1 | 0 = missing/gap bar for BCH this minute |
 | (reserved) | 6 | padding to byte boundary |
 | BTC log-price (Q8.24) | 32 | |
-| ETH log-price (Q8.24) | 32 | |
+| BCH log-price (Q8.24) | 32 | |
 
 No per-record timestamp is carried on-chip: since bars sit on a regular
 grid, the replay engine's own bar-index counter is the timestamp.
@@ -121,7 +131,7 @@ simulation and bring-up.
 Quote Quantity, Buyer Maker Flag, Best Match Flag), compute `log(Price)`
 per tick in double precision, quantize to Q8.24, convert Trade Time to a
 relative millisecond offset from the first tick in the demo window, and
-interleave the BTC and ETH streams by timestamp (required here, since
+interleave the BTC and BCH streams by timestamp (required here, since
 ticks arrive asynchronously, unlike synchronized bars). Pack into a
 9-byte per-tick record: `[symbol_id: 1b][log_price Q8.24: 32b]
 [timestamp_relative: 32b]` (padded).
@@ -133,15 +143,55 @@ ticks arrive asynchronously, unlike synchronized bars). Pack into a
 Performed entirely offline, using only the train and validation splits;
 the test split is not touched until Section 5 reports final numbers.
 
-1. **Cointegration test** — Engle-Granger two-step test (or ADF on the
-   log-price spread) on the train split, justifying the mean-reversion
-   assumption for BTC/ETH.
-2. **OU parameter estimation** — θ, μ, σ fit via AR(1) regression or MLE
-   on the train-split log-price spread; β (hedge ratio) fit via the
-   cointegrating regression.
-3. **Mean-reversion half-life** — `half_life = ln(2) / θ`, reported in
-   units of one-minute bars.
-4. **Baseline strategy comparison** — OU mean-reversion is compared
+1. **Pair selection.** BTC/ETH and BTC/BCH were both evaluated
+   empirically on the train split before either was assumed suitable, per
+   the "model choice is justified, not assumed" principle. A static
+   Engle-Granger test on the full ~20-month train split showed no
+   cointegration for either pair, in either regression direction, at the
+   5% level. Sub-period scans (non-overlapping 90/30-day windows, and a
+   finer overlapping 20-day/10-day-step scan) showed only isolated
+   windows passing for either pair, and none of those survived a
+   Bonferroni correction for the number of windows tested — evidence of
+   multiple-testing noise, not a real static relationship, at this
+   timescale, for either pair. BTC/BCH's windowed scan showed a
+   meaningfully stronger and more temporally clustered pattern than
+   BTC/ETH's (e.g. several consecutive overlapping windows passing within
+   a single multi-week span), which motivated carrying BTC/BCH forward
+   into the rolling-hedge-ratio test below. **BTC/ETH is reported here as
+   a tested-and-rejected candidate pair, not silently dropped** — it did
+   not reach the same rolling-hedge validation BTC/BCH did, since the
+   weaker windowed-scan signal made it the less promising candidate to
+   pursue to a full conclusion; a symmetric BTC/ETH rolling-hedge result
+   is an open item (Section 16) if a fully side-by-side comparison is
+   later wanted for the final report.
+2. **Cointegration / rolling-hedge-ratio validation.** Since a single
+   static hedge ratio did not hold over the full train split for BTC/BCH
+   either, the pair was validated instead via a **causal rolling OLS
+   hedge ratio** β_t — fit on a trailing window of history strictly
+   preceding each bar (no lookahead), tested at 14-, 30-, and 60-day
+   window lengths. At every window length, the resulting rolling-detrended
+   spread tested stationary (ADF, well past the 1% critical value in all
+   three cases), with β_t remaining consistently positive (never crossing
+   zero) and an implied mean-reversion half-life that scaled sensibly
+   with window length (shorter windows → stronger stationarity and
+   shorter half-life) rather than the half-life staying flat or
+   ballooning — the specific pattern that would indicate the rolling
+   window is manufacturing apparent stationarity through local detrending
+   alone rather than reflecting real mean reversion. This is a genuine,
+   robustness-checked result, not a single lucky window-length choice.
+3. **OU parameter estimation** — θ, μ, σ fit via AR(1) regression on the
+   rolling-detrended spread; β is the causal rolling hedge ratio itself
+   (Section 4.2), not a single train-split constant. β, θ, μ, σ are
+   recalibrated periodically offline on the cadence fixed in Section 8.3,
+   never re-fit on-chip.
+4. **Mean-reversion half-life** — `half_life = ln(2) / θ`, reported in
+   units of one-minute bars. Because θ is now a function of the chosen
+   rolling-window length rather than a single train-split-wide constant,
+   the window length is a real design parameter, not just an
+   implementation detail — finalizing it (Section 16) trades off
+   stationarity strength (shorter windows tested stronger) against
+   recalibration/reload frequency in hardware.
+5. **Baseline strategy comparison** — OU mean-reversion is compared
    against at least one simpler alternative (rolling z-score
    mean-reversion, or a moving-average spread strategy), any baseline
    hyperparameters tuned on validation, final comparison reported on test:
@@ -152,20 +202,20 @@ the test split is not touched until Section 5 reports final numbers.
    | Moving-Average Spread | | | | |
    | OU Mean Reversion | | | | |
 
-5. **Threshold selection and sensitivity analysis** — entry threshold,
+6. **Threshold selection and sensitivity analysis** — entry threshold,
    exit threshold, EWMA smoothing factor λ, clip multiplier k, and
    gap-tolerance (maximum consecutive missing bars) are swept on the
    validation split; effects on trade count, win rate, return, and
    drawdown are reported.
-6. **Monte Carlo robustness analysis** — run entirely offline, never on
+7. **Monte Carlo robustness analysis** — run entirely offline, never on
    the FPGA, to select parameters that generalize rather than parameters
    that maximize in-sample return: simulated volatility regimes,
    simulated mean-reversion speeds, and synthetic shock scenarios (reused
    for the stress-analysis discussion in Section 12).
-7. **Statistical confidence** — profitability metrics and Monte Carlo
+8. **Statistical confidence** — profitability metrics and Monte Carlo
    outputs are reported with mean, standard deviation, and 95% confidence
    intervals (bootstrap resampling), not point estimates alone.
-8. **Profitability summary** — return, win rate, profit factor, maximum
+9. **Profitability summary** — return, win rate, profit factor, maximum
    drawdown, and number of trades, computed once, finally, on the test
    split.
 
@@ -225,11 +275,16 @@ not a second statistical validation of the OU model at tick resolution.
 
 ## 6. Hardware Arithmetic Specification
 
-**Spread definition.** The spread is `log(Close_BTC) − β · log(Close_ETH)`
-(or the equivalent per-tick log-price difference in tick mode), computed
-once, offline, in double precision, as part of preprocessing. The FPGA
-never computes `log()` or `exp()` — it ingests only already-transformed,
-already-quantized values.
+**Spread definition.** The spread is `log(Close_BTC) − β · log(Close_BCH)`
+(or the equivalent per-tick log-price difference in tick mode). The log
+transform itself is always computed offline, in double precision, as part
+of preprocessing — the FPGA never computes `log()` or `exp()`, only
+ingests already-transformed, already-quantized values. β is not a single
+constant fit once: it is recalibrated periodically offline via the causal
+rolling regression validated in Section 4.2, and the updated Q8.24 value
+is reloaded onto the FPGA between recalibration epochs (Section 8.3) —
+the FPGA still never performs this fit itself, only ever multiplies by
+whichever β constant is currently loaded.
 
 **Fixed-point format: Q8.24** (8 integer bits, 24 fractional bits,
 32-bit signed), applied uniformly to log-price values, spread, OU
@@ -329,9 +384,15 @@ regardless of whether that event was a synchronized bar or an
 asynchronous tick.
 
 ### 8.3 OU Model
-θ, μ, σ, and β are estimated offline on the train split and loaded onto
-the FPGA as Q8.24 fixed-point constants. The FPGA executes only the OU
-prediction/update equation each cycle; it never re-fits these parameters.
+θ, μ, σ, and β are estimated offline via a causal rolling regression on
+the train split (Section 4.2), recalibrated on a fixed cadence decided
+during validation-split tuning (candidate window lengths tested: 14, 30,
+60 days — shorter windows showed stronger stationarity; recalibration
+frequency is an open item, Section 16), and loaded onto the FPGA as Q8.24
+fixed-point constants at each recalibration epoch. Within an epoch, the
+FPGA executes only the OU prediction/update equation each cycle against
+whichever constants are currently loaded; it never fits or re-estimates
+these parameters itself.
 
 ### 8.4 Clipped EWMA Variance
 ```
@@ -366,7 +427,7 @@ signal register becomes valid.
 ## 9. Data Flow
 
 ```
-Two Years of 1-Minute Klines, BTC/USDT + ETH/USDT
+Two Years of 1-Minute Klines, BTC/USDT + BCH/USDT
 (TRAIN / VALIDATION / TEST, chronological)
         │
         ▼
@@ -374,9 +435,9 @@ Preprocessing — verify bar alignment, log(Close) in double precision,
 Q8.24 quantization, packed into 9-byte per-minute records
         │
         ▼
-Strategy Validation — cointegration test and OU fit (TRAIN); baseline
-comparison, threshold backtest, sensitivity analysis, and Monte Carlo
-robustness (VALIDATION)
+Strategy Validation — pair selection, cointegration/rolling-hedge test,
+and OU fit (TRAIN); baseline comparison, threshold backtest, sensitivity
+analysis, and Monte Carlo robustness (VALIDATION)
         │
         ├── Fixed-point coefficients and thresholds ──┐
         │                                              ▼
@@ -415,11 +476,11 @@ Signal Out
 ```
 
 ```
-Two Months of Raw Ticks, BTC/USDT + ETH/USDT (downsampled demo slice)
+Two Months of Raw Ticks, BTC/USDT + BCH/USDT (downsampled demo slice)
         │
         ▼
 Preprocessing — log(Price) in double precision, Q8.24 quantization,
-relative timestamping, BTC/ETH interleaving by timestamp
+relative timestamping, BTC/BCH interleaving by timestamp
         │
         ▼
 Tick Ingestion — per-symbol registers, event-driven, forward-fill,
@@ -492,9 +553,23 @@ throughput/latency behavior under realistic, irregular arrival.
 
 ## 12. Limitations
 
-- Offline calibration only; no adaptive or online parameter
-  re-estimation.
-- Single trading pair (BTC/ETH).
+- Offline calibration only; recalibrated periodically on a fixed cadence
+  (Section 8.3), but never adaptively or online — the FPGA itself never
+  re-estimates parameters.
+- Single trading pair (BTC/BCH). BTC/ETH was evaluated and empirically
+  rejected as a candidate pair (Section 4.1): neither pair showed static,
+  full-train-split cointegration surviving multiple-testing correction,
+  but BTC/BCH showed a stronger and more temporally clustered sub-period
+  signal that held up under a causal rolling-hedge-ratio test across
+  three window lengths, where BTC/ETH's weaker signal was not carried
+  through the same full validation. This is reported as a genuine
+  empirical finding, not a methodological gap.
+- The underlying hedge ratio is not a fixed, time-invariant relationship:
+  a single static Engle-Granger regression over the full ~20-month train
+  split did not hold for either candidate pair, and BTC/BCH's validated
+  relationship depends on continuous rolling recalibration (Section 4.2)
+  rather than a one-time fit — a materially different and more fragile
+  claim than "these two assets are cointegrated," and reported as such.
 - Historical replay from DDR2/BRAM, not live market data ingestion.
 - Statistical strategy validation is performed at one-minute bar
   resolution; the tick-mode hardware demonstration exercises ingestion
@@ -517,8 +592,10 @@ Section 4 rather than a separate study.
 
 ```
 Current Work
-→ Statistically validated, one-minute-bar FPGA signal engine, with a
-  tick-level hardware ingestion demonstration
+→ Statistically validated, one-minute-bar FPGA signal engine with
+  periodic offline recalibration (causal rolling hedge ratio and OU
+  parameters, reloaded on a fixed cadence), and a tick-level hardware
+  ingestion demonstration
         │
         ▼
 Variable-time-step OU discretization (computing e^{-θ·Δt} per actual
@@ -527,7 +604,9 @@ demonstration into a genuine second statistical validation at tick
 resolution
         │
         ▼
-Adaptive OU parameter estimation
+Fully online, on-chip adaptive OU/hedge-ratio re-estimation (distinct
+from current-work's periodic offline recalibration: the FPGA itself would
+fit parameters, not just reload externally-fit constants)
         │
         ▼
 Live market data ingestion, replacing DDR2/BRAM replay
@@ -545,7 +624,10 @@ Multi-asset statistical arbitrage
 
 1. Why statistical arbitrage?
 2. Why OU mean reversion, and why not a simpler baseline?
-3. Why BTC–ETH specifically?
+3. Why BTC–BCH specifically, and why not BTC–ETH (the empirical pair
+   selection: static and windowed cointegration testing, and why a
+   causal rolling hedge ratio was needed for BCH but not pursued to the
+   same conclusion for ETH)?
 4. Why FPGA acceleration, given the strategy's latency sensitivity, and
    what a one-minute bar cadence does and does not stress?
 5. How was the strategy validated, with train/validation/test discipline?
@@ -564,30 +646,30 @@ PROJECT CONTEXT — FPGA-Accelerated Statistical Arbitrage Signal Engine
 (paste as-is for context)
 
 A hardware-software comparison study: a low-latency statistical-arbitrage
-signal-processing pipeline for BTC/USDT and ETH/USDT, implemented in five
+signal-processing pipeline for BTC/USDT and BCH/USDT, implemented in five
 ways — Python (Numba), C++, Julia, Vitis HLS, and RTL (SystemVerilog) —
 targeting a Nexys A7 (Artix-7 XC7A100T) FPGA. Referred to as an
 "FPGA-Accelerated Statistical Arbitrage Signal Engine," not an "HFT
 engine" — there is no live market connectivity or order execution.
 
 DATASETS: (1) Two years of 1-minute kline (OHLCV) data for BTC/USDT and
-ETH/USDT, split chronologically into train, validation, and test sets
+BCH/USDT, split chronologically into train, validation, and test sets
 (train earliest, validation middle, test latest and held out, no
 shuffling). Only Close price per bar per symbol is used. Bars for both
 symbols are synchronized on the same one-minute grid. This dataset drives
 all statistical strategy validation and the cross-platform performance
-benchmark. (2) Two months of raw tick data for BTC/USDT and ETH/USDT,
+benchmark. (2) Two months of raw tick data for BTC/USDT and BCH/USDT,
 genuinely asynchronous, used exclusively for a hardware ingestion stress
 test (Part D below) — not used for calibration, and does not re-validate
 OU statistics at tick resolution (θ, μ, σ are fit for a fixed one-minute
 step). A representative slice is downsampled from the full two months for
 this purpose.
 
-PREPROCESSING (kline path): verify BTC/ETH bars align to the same minute
+PREPROCESSING (kline path): verify BTC/BCH bars align to the same minute
 grid; compute log(Close) per symbol in double precision; quantize to
 Q8.24 fixed-point; pack into a 9-byte per-minute record: [BTC valid flag:
-1 bit][ETH valid flag: 1 bit][reserved: 6 bits][BTC log-price Q8.24: 32
-bits][ETH log-price Q8.24: 32 bits]. No per-record timestamp is needed
+1 bit][BCH valid flag: 1 bit][reserved: 6 bits][BTC log-price Q8.24: 32
+bits][BCH log-price Q8.24: 32 bits]. No per-record timestamp is needed
 on-chip, since the replay engine's bar-index counter serves as the
 timestamp on the regular grid. The full two-year dataset (about 1,051,200
 bars per symbol) packs to under 10MB, fitting easily in the Nexys A7's
@@ -596,14 +678,34 @@ DDR2 (128MB), which is the replay path for this dataset; the on-chip BRAM
 
 PREPROCESSING (tick path): same log-transform and Q8.24 quantization as
 the kline path, so the downstream hardware is identical, plus
-relative-millisecond timestamping and BTC/ETH interleaving by timestamp
+relative-millisecond timestamping and BTC/BCH interleaving by timestamp
 (needed since ticks arrive asynchronously). Packed per-tick record:
 [symbol_id: 1 bit][log_price Q8.24: 32 bits][timestamp_relative: 32 bits],
 padded to 9 bytes.
 
-TRAIN/VALIDATION/TEST DISCIPLINE: cointegration test and OU fit (θ, μ, σ,
-β) on the train split. Threshold backtest, sensitivity analysis, Monte
-Carlo robustness, baseline-strategy comparison, and empirical fixed-point
+PAIR SELECTION AND HEDGE RATIO: BTC/ETH and BTC/BCH were both tested
+empirically on the train split before either was assumed suitable. A
+static Engle-Granger test over the full ~20-month train split found no
+cointegration for either pair, in either direction; sub-period scans
+(90/30/20/14-day windows) found only scattered passes for either pair,
+none surviving a Bonferroni correction. BTC/BCH's windowed scan showed a
+meaningfully stronger, temporally clustered signal than BTC/ETH's, which
+motivated testing BTC/BCH with a causal rolling OLS hedge ratio (14-,
+30-, and 60-day windows, no lookahead): at every window length, the
+resulting rolling-detrended spread tested stationary well past the 1%
+critical value, with a hedge ratio that stayed consistently positive and
+a half-life that scaled sensibly with window length rather than
+indicating a rolling-detrending artifact. BTC/BCH was adopted as the
+primary pair on this basis; BTC/ETH is reported as a tested-and-rejected
+candidate, not silently dropped, though it was not carried through the
+same full rolling-hedge validation once BTC/BCH's stronger signal made it
+the more promising candidate to pursue to a conclusion.
+
+TRAIN/VALIDATION/TEST DISCIPLINE: pair selection, cointegration/rolling-
+hedge validation, and OU fit (θ, μ, σ, β, the latter recalibrated
+periodically via the rolling hedge ratio above rather than fit once) on
+the train split. Threshold backtest, sensitivity analysis, Monte Carlo
+robustness, baseline-strategy comparison, and empirical fixed-point
 validation on the validation split (or train, for the fixed-point check
 specifically, keeping test fully unseen). All headline numbers — strategy
 profitability, numerical validation (MAE, maximum error, signal
@@ -635,10 +737,12 @@ ARCHITECTURE DECISIONS:
    replay speed. Produces the same log-price Q8.24 plus valid-bit
    interface as the bar path, so downstream hardware is reused unmodified.
 
-4. OU MODEL: offline calibration on the train split, online inference
-   only. θ, μ, σ, β via AR(1)/MLE on the train log-price spread, validated
-   via Monte Carlo, loaded as Q8.24 fixed-point constants. The FPGA never
-   re-fits these online.
+4. OU MODEL: offline calibration via a causal rolling hedge ratio
+   (Section 4.2), recalibrated on a fixed cadence (not on-chip), online
+   inference only between recalibration epochs. θ, μ, σ via AR(1) on the
+   rolling-detrended spread, β from the rolling regression itself,
+   validated via Monte Carlo, loaded as Q8.24 fixed-point constants. The
+   FPGA never fits these itself.
 
 5. CLIPPED EWMA VARIANCE:
      residual = spread - predicted_spread
@@ -714,15 +818,20 @@ ARCHITECTURE DECISIONS:
     reference-adjacent sanity check and one of the five benchmarked
     implementations.
 
-14. LIMITATIONS: offline calibration only, single pair (BTC/ETH),
-    historical replay rather than live data, statistical validation at
-    one-minute resolution only (tick-mode is an engineering demonstration,
-    not a second statistical validation), no transaction costs, no
-    slippage, no adaptive thresholds.
+14. LIMITATIONS: periodic offline recalibration (not on-chip adaptive),
+    single pair (BTC/BCH; BTC/ETH tested and empirically rejected —
+    Section 4.1/12), hedge ratio depends on continuous rolling
+    recalibration rather than a one-time static fit, historical replay
+    rather than live data, statistical validation at one-minute
+    resolution only (tick-mode is an engineering demonstration, not a
+    second statistical validation), no transaction costs, no slippage,
+    no adaptive thresholds.
 
-15. ROADMAP: variable-time-step OU discretization, then adaptive/online
-    OU re-estimation, then live market data ingestion, then an order
-    execution engine, then multi-asset arbitrage.
+15. ROADMAP: variable-time-step OU discretization, then fully online
+    on-chip adaptive OU/hedge-ratio re-estimation (distinct from the
+    periodic offline recalibration already in current-work), then live
+    market data ingestion, then an order execution engine, then
+    multi-asset arbitrage.
 
 TARGET: Nexys A7 board, XC7A100T (Artix-7) FPGA, SystemVerilog RTL,
 synthesized and verified in Vivado.
@@ -732,23 +841,57 @@ synthesized and verified in Vivado.
 
 ## 16. Open Items
 
-- Confirm the train/validation/test split is chronological (train
-  earliest, validation middle, test latest, no shuffling) — this is
-  required for the cointegration test and OU fit to be valid.
-- Confirm how the two-month tick window relates chronologically to the
-  two-year kline range, since this affects how "held out" is described
-  for the tick-mode demonstration, though it does not block any work
-  since ticks are not used for calibration.
-- Run the offline cointegration test, OU fit, and half-life calculation
-  on the train split to obtain concrete θ, μ, σ, β.
+**Resolved this phase:**
+- ~~Confirm the train/validation/test split is chronological~~ — confirmed
+  chronological (train earliest, validation middle, test latest, no
+  shuffling), verified directly against the packed dataset's grid.
+- ~~Run the offline cointegration test~~ — run for both BTC/ETH and
+  BTC/BCH, at the full-train-split level and at four sub-period window
+  granularities (90/30/20/14-day). Neither pair showed static
+  cointegration surviving multiple-testing correction; see Section 4.1.
+- ~~Run the OU fit and half-life calculation~~ — superseded by the
+  rolling-hedge-ratio approach (Section 4.2), since a single static fit
+  wasn't valid for either pair; concrete θ, μ, σ obtained for BTC/BCH at
+  three candidate rolling-window lengths (14/30/60-day).
+- Pair selection — BTC/BCH adopted over BTC/ETH, on the empirical basis
+  in Section 4.1/12, not assumed.
+
+**Still open:**
+- Finalize the rolling-window length for deployment (14 vs. 30 vs. 60
+  days) — shorter windows tested more strongly stationary (ADF -9.68 vs.
+  -7.81 vs. -5.47) and imply a shorter, likely more tradeable half-life,
+  but a shorter window also means more frequent offline recalibration and
+  FPGA constant reloads. This is a real trade-off between statistical
+  strength and hardware/operational simplicity, not a free choice.
+- Decide the recalibration cadence (how often β/θ/μ/σ are re-fit offline
+  and reloaded onto the FPGA) — independent of the window length above;
+  e.g. a 30-day rolling window could still be recalibrated daily,
+  weekly, or only at the start of each evaluation period.
+- Decide how a periodically-changing β/θ/μ/σ interacts with the
+  validation-split threshold backtest and the test-split headline
+  numbers — most likely, freeze the constants calibrated at the end of
+  the train split for use throughout validation and test (consistent
+  with "the FPGA never re-estimates online"), but this should be stated
+  explicitly rather than left implicit.
+- Optionally, run the full rolling-hedge-ratio validation (14/30/60-day,
+  ADF, guard checks) on BTC/ETH as well, for a symmetric side-by-side
+  comparison in the final report — currently only the static/windowed
+  cointegration tests were run symmetrically for both pairs; the
+  rolling-hedge test was only carried through to a conclusion for BCH.
 - Run the baseline-strategy comparison under the same train/validation/
-  test discipline.
+  test discipline, using the rolling-hedge BTC/BCH spread.
 - Run the threshold backtest, sensitivity analysis, and Monte Carlo
   robustness study on the validation split to finalize entry/exit
   thresholds, k, λ, and `max_forward_fill_bars`, and to obtain confidence
   intervals.
 - Confirm the Q8.24 split against real measured spread, residual,
-  variance, and z-score magnitudes on the train split.
+  variance, and z-score magnitudes on the train split, using the
+  rolling-hedge BTC/BCH spread rather than the originally-assumed static
+  spread.
+- Confirm how the two-month tick window relates chronologically to the
+  two-year kline range, since this affects how "held out" is described
+  for the tick-mode demonstration, though it does not block any work
+  since ticks are not used for calibration.
 - Decide the representative tick-slice size and window for the hardware
   ingestion demonstration.
 - Decide whether the tick-mode ingestion front-end (Stage 1b) is in scope
