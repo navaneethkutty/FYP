@@ -5,14 +5,14 @@
     "BTCUSDT-1m-2025-12.csv",
     "BTCUSDT-1m-2026-01.csv"
   ],
-  "eth_files": [
-    "ETHUSDT-1m-2025-11.csv",
-    "ETHUSDT-1m-2025-12.csv",
-    "ETHUSDT-1m-2026-01.csv"
+  "bch_files": [
+    "BCHUSDT-1m-2025-11.csv",
+    "BCHUSDT-1m-2025-12.csv",
+    "BCHUSDT-1m-2026-01.csv"
   ],
   "format": {
     "record_bytes": 9,
-    "layout": "flags(1B) | btc_log_q8_24(int32 LE) | eth_log_q8_24(int32 LE)",
+    "layout": "flags(1B) | btc_log_q8_24(int32 LE) | bch_log_q8_24(int32 LE)",
     "int_bits": 8,
     "frac_bits": 24,
     "endianness": "little"
@@ -23,13 +23,13 @@
   "grid_end_ms": 1769903940000,
   "gap_stats": {
     "btc_missing_pct": 0.0,
-    "eth_missing_pct": 0.0,
+    "bch_missing_pct": 0.0,
     "btc_max_consecutive_gap_bars": 0,
-    "eth_max_consecutive_gap_bars": 0
+    "bch_max_consecutive_gap_bars": 0
   },
   "quantization_overflows": {
     "btc": 0,
-    "eth": 0
+    "bch": 0
   },
   "file": "klines.bin",
   "size_bytes": 1192320

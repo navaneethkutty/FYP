@@ -8,10 +8,10 @@ Matches the project's actual layout — monthly tick files in one directory:
 
     data/fpga/extracted/BTCUSDT-trades-2026-02.csv
     data/fpga/extracted/BTCUSDT-trades-2026-03.csv
-    data/fpga/extracted/ETHUSDT-trades-2026-02.csv
-    data/fpga/extracted/ETHUSDT-trades-2026-03.csv
+    data/fpga/extracted/BCHUSDT-trades-2026-02.csv
+    data/fpga/extracted/BCHUSDT-trades-2026-03.csv
 
-All monthly files matching --btc-glob / --eth-glob inside --indir are
+All monthly files matching --btc-glob / --bch-glob inside --indir are
 lazily scanned and concatenated (polars scan_csv, not loaded eagerly), and
 your --start/--duration-minutes window is pushed down into that scan — so
 picking a short window still doesn't require materializing the full
@@ -148,7 +148,7 @@ def main():
                      help="Directory holding monthly tick CSVs, e.g. data/fpga/extracted")
     ap.add_argument("--outdir", required=True, type=Path)
     ap.add_argument("--btc-glob", default="BTCUSDT-trades-*.csv")
-    ap.add_argument("--eth-glob", default="ETHUSDT-trades-*.csv")
+    ap.add_argument("--bch-glob", default="BCHUSDT-trades-*.csv")
     ap.add_argument("--start", type=str, default=None,
                      help="Window start, e.g. '2026-02-01 00:00:00' (UTC). "
                           "Always set this for the real multi-month, multi-GB files — "
@@ -169,18 +169,18 @@ def main():
     print(f"Loading BTC files from {args.indir} (pattern: {args.btc_glob})")
     btc, btc_files = load_ticks_windowed(args.indir, args.btc_glob, start_ms, end_ms)
     print(f"  {len(btc_files)} file(s): {', '.join(f.name for f in btc_files)}")
-    print(f"Loading ETH files from {args.indir} (pattern: {args.eth_glob})")
-    eth, eth_files = load_ticks_windowed(args.indir, args.eth_glob, start_ms, end_ms)
-    print(f"  {len(eth_files)} file(s): {', '.join(f.name for f in eth_files)}")
+    print(f"Loading BCH files from {args.indir} (pattern: {args.bch_glob})")
+    bch, bch_files = load_ticks_windowed(args.indir, args.bch_glob, start_ms, end_ms)
+    print(f"  {len(bch_files)} file(s): {', '.join(f.name for f in bch_files)}")
 
-    if btc.height == 0 or eth.height == 0:
+    if btc.height == 0 or bch.height == 0:
         raise SystemExit("Selected window produced zero ticks for one or both symbols — "
                           "check --start / --duration-minutes against the data's actual range.")
 
     btc = btc.with_columns(pl.lit(0, dtype=pl.UInt8).alias("symbol_id"))
-    eth = eth.with_columns(pl.lit(1, dtype=pl.UInt8).alias("symbol_id"))
+    bch = bch.with_columns(pl.lit(1, dtype=pl.UInt8).alias("symbol_id"))
 
-    merged = pl.concat([btc, eth]).sort("trade_time", maintain_order=True)
+    merged = pl.concat([btc, bch]).sort("trade_time", maintain_order=True)
 
     t0 = merged["trade_time"][0]
     merged = merged.with_columns((pl.col("trade_time") - t0).alias("ts_rel"))
@@ -209,24 +209,24 @@ def main():
     out_path.write_bytes(records.tobytes())
 
     btc_gaps = inter_arrival_stats(btc["trade_time"].to_numpy())
-    eth_gaps = inter_arrival_stats(eth["trade_time"].to_numpy())
+    bch_gaps = inter_arrival_stats(bch["trade_time"].to_numpy())
     interleaved_gaps = inter_arrival_stats(merged["trade_time"].to_numpy())
 
     metadata = {
         "source_dir": str(args.indir),
         "btc_files": [p.name for p in btc_files],
-        "eth_files": [p.name for p in eth_files],
+        "bch_files": [p.name for p in bch_files],
         "format": {
             "record_bytes": 9,
             "layout": "symbol_id(1B) | log_price_q8_24(int32 LE) | timestamp_relative_ms(uint32 LE)",
             "int_bits": args.int_bits,
             "frac_bits": args.frac_bits,
             "endianness": "little",
-            "symbol_id_map": {"0": "BTCUSDT", "1": "ETHUSDT"},
+            "symbol_id_map": {"0": "BTCUSDT", "1": "BCHUSDT"},
         },
         "window": {"start_ms": int(t0), "end_ms": int(merged["trade_time"][-1]), "span_ms": span_ms},
-        "counts": {"btc_ticks": btc.height, "eth_ticks": eth.height, "total_ticks": merged.height},
-        "inter_arrival_ms": {"btc_only": btc_gaps, "eth_only": eth_gaps, "interleaved": interleaved_gaps},
+        "counts": {"btc_ticks": btc.height, "bch_ticks": bch.height, "total_ticks": merged.height},
+        "inter_arrival_ms": {"btc_only": btc_gaps, "bch_only": bch_gaps, "interleaved": interleaved_gaps},
         "quantization_overflows": int(overflow.sum()),
         "file": out_path.name,
         "size_bytes": records.nbytes,

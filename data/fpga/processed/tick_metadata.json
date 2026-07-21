@@ -4,9 +4,9 @@
     "BTCUSDT-trades-2026-02.csv",
     "BTCUSDT-trades-2026-03.csv"
   ],
-  "eth_files": [
-    "ETHUSDT-trades-2026-02.csv",
-    "ETHUSDT-trades-2026-03.csv"
+  "bch_files": [
+    "BCHUSDT-trades-2026-02.csv",
+    "BCHUSDT-trades-2026-03.csv"
   ],
   "format": {
     "record_bytes": 9,
@@ -16,7 +16,7 @@
     "endianness": "little",
     "symbol_id_map": {
       "0": "BTCUSDT",
-      "1": "ETHUSDT"
+      "1": "BCHUSDT"
     }
   },
   "window": {
@@ -26,8 +26,8 @@
   },
   "counts": {
     "btc_ticks": 453145,
-    "eth_ticks": 441442,
-    "total_ticks": 894587
+    "bch_ticks": 10906,
+    "total_ticks": 464051
   },
   "inter_arrival_ms": {
     "btc_only": {
@@ -35,18 +35,18 @@
       "max_gap_ms": 1760.0,
       "mean_gap_ms": 7.944448122451141
     },
-    "eth_only": {
+    "bch_only": {
       "min_gap_ms": 0.0,
-      "max_gap_ms": 1230.0,
-      "mean_gap_ms": 8.154113460235909
+      "max_gap_ms": 25086.0,
+      "mean_gap_ms": 329.4070609812013
     },
     "interleaved": {
       "min_gap_ms": 0.0,
-      "max_gap_ms": 874.0,
-      "mean_gap_ms": 4.024184371318129
+      "max_gap_ms": 1643.0,
+      "mean_gap_ms": 7.75773946772977
     }
   },
   "quantization_overflows": 0,
   "file": "ticks.bin",
-  "size_bytes": 8051283
+  "size_bytes": 4176459
 }

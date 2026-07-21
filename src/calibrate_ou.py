@@ -164,7 +164,7 @@ def main():
     print(f"Running Engle-Granger cointegration test (ADF, maxlag={args.adf_maxlag}, autolag='aic') ...")
     t0 = time.perf_counter()
     try:
-        from statsmodels.tsa.stattools import coint
+        from statsmodels.tsa.stattools import coint, adfuller
     except ImportError:
         raise SystemExit(
             "statsmodels is required for the Engle-Granger test's MacKinnon critical values "
@@ -175,9 +175,35 @@ def main():
                                          maxlag=args.adf_maxlag, autolag="aic")
     t_coint = time.perf_counter() - t0
     cointegrated_5pct = bool(eg_pvalue < 0.05)
-    print(f"  test statistic={eg_stat:.4f}  p-value={eg_pvalue:.6f}  "
+    print(f"  [BTC ~ ETH] test statistic={eg_stat:.4f}  p-value={eg_pvalue:.6f}  "
           f"critical(1%/5%/10%)={[round(c, 4) for c in eg_crit]}  ({t_coint:.3f}s)")
     print(f"  {'COINTEGRATED' if cointegrated_5pct else 'NOT COINTEGRATED'} at the 5% level")
+
+    print("Running reverse-direction Engle-Granger test (ETH ~ alpha + beta*BTC), as a diagnostic ...")
+    t0 = time.perf_counter()
+    rev_alpha, rev_beta = ols_hedge_ratio(eth_log, btc_log)
+    eg_stat_rev, eg_pvalue_rev, eg_crit_rev = coint(eth_log, btc_log, trend="c",
+                                                     maxlag=args.adf_maxlag, autolag="aic")
+    t_coint_rev = time.perf_counter() - t0
+    cointegrated_rev = bool(eg_pvalue_rev < 0.05)
+    print(f"  [ETH ~ BTC] test statistic={eg_stat_rev:.4f}  p-value={eg_pvalue_rev:.6f}  "
+          f"({'COINTEGRATED' if cointegrated_rev else 'NOT COINTEGRATED'} at 5%)  ({t_coint_rev:.3f}s)")
+
+    print("Running individual unit-root (ADF) tests on each log-price series "
+          "(standard I(1) precondition check) ...")
+    t0 = time.perf_counter()
+    btc_adf_stat, btc_adf_p, _, _, btc_adf_crit, _ = adfuller(
+        btc_log, maxlag=args.adf_maxlag, autolag="aic", regression="c")
+    eth_adf_stat, eth_adf_p, _, _, eth_adf_crit, _ = adfuller(
+        eth_log, maxlag=args.adf_maxlag, autolag="aic", regression="c")
+    t_unit_root = time.perf_counter() - t0
+    btc_is_i1 = btc_adf_p >= 0.05  # fails to reject unit root -> consistent with I(1)
+    eth_is_i1 = eth_adf_p >= 0.05
+    print(f"  BTC log-price: ADF stat={btc_adf_stat:.4f}  p={btc_adf_p:.4f}  "
+          f"({'unit root present (I(1), as expected)' if btc_is_i1 else 'REJECTS unit root — BTC log-price itself looks stationary'})")
+    print(f"  ETH log-price: ADF stat={eth_adf_stat:.4f}  p={eth_adf_p:.4f}  "
+          f"({'unit root present (I(1), as expected)' if eth_is_i1 else 'REJECTS unit root — ETH log-price itself looks stationary'})")
+    print(f"  ({t_unit_root:.3f}s)")
 
     print(f"Fitting OU process via AR(1) on the spread (dt={args.dt}) ...")
     t0 = time.perf_counter()
@@ -208,10 +234,21 @@ def main():
             "cointegrated_5pct": cointegrated_5pct,
             "adf_maxlag": args.adf_maxlag,
         },
+        "engle_granger_reverse_direction": {
+            "regression": {"alpha": rev_alpha, "beta": rev_beta},
+            "statistic": float(eg_stat_rev),
+            "pvalue": float(eg_pvalue_rev),
+            "cointegrated_5pct": cointegrated_rev,
+        },
+        "unit_root_preconditions": {
+            "btc_log_price": {"adf_stat": float(btc_adf_stat), "pvalue": float(btc_adf_p), "is_i1": bool(btc_is_i1)},
+            "eth_log_price": {"adf_stat": float(eth_adf_stat), "pvalue": float(eth_adf_p), "is_i1": bool(eth_is_i1)},
+        },
         "ou_parameters": ou,
         "timing_seconds": {
             "load": t_load, "cointegrating_regression": t_ols,
-            "engle_granger_test": t_coint, "ou_fit": t_ou, "total": t_total,
+            "engle_granger_test": t_coint, "engle_granger_reverse": t_coint_rev,
+            "unit_root_tests": t_unit_root, "ou_fit": t_ou, "total": t_total,
         },
     }
 

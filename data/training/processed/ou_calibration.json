@@ -1,0 +1,59 @@
+{
+  "source_bin": "..\\data\\training\\processed\\klines.bin",
+  "n_bars": 876960,
+  "dt_bars": 1.0,
+  "cointegrating_regression": {
+    "alpha": 6.838019171748543,
+    "beta": 0.7377913289336943
+  },
+  "engle_granger": {
+    "statistic": -1.722464895106814,
+    "pvalue": 0.6665628199770589,
+    "critical_values": {
+      "1%": -3.8964524885407767,
+      "5%": -3.3361369673813486,
+      "10%": -3.04445483626156
+    },
+    "cointegrated_5pct": false,
+    "adf_maxlag": 8
+  },
+  "engle_granger_reverse_direction": {
+    "regression": {
+      "alpha": -0.11288184644825705,
+      "beta": 0.5414984482660771
+    },
+    "statistic": -2.5079427376683316,
+    "pvalue": 0.275577315924332,
+    "cointegrated_5pct": false
+  },
+  "unit_root_preconditions": {
+    "btc_log_price": {
+      "adf_stat": -1.7725482918198048,
+      "pvalue": 0.394173331882554,
+      "is_i1": true
+    },
+    "eth_log_price": {
+      "adf_stat": -2.4748161955886334,
+      "pvalue": 0.12172266642526003,
+      "is_i1": true
+    }
+  },
+  "ou_parameters": {
+    "phi": 0.9999933503891101,
+    "c": 4.4812983522491733e-07,
+    "theta": 6.6496329986799475e-06,
+    "mu": 0.06739188843429396,
+    "sigma": 0.0007500993500118994,
+    "half_life_bars": 104238.41145782714,
+    "residual_variance": 5.626452934964764e-07
+  },
+  "timing_seconds": {
+    "load": 0.026624899997841567,
+    "cointegrating_regression": 0.011898099997779354,
+    "engle_granger_test": 5.3234264999991865,
+    "engle_granger_reverse": 3.185829100002593,
+    "unit_root_tests": 4.815641299996059,
+    "ou_fit": 0.01620000000548316,
+    "total": 13.381107799999882
+  }
+}

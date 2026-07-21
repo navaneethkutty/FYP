@@ -3,7 +3,8 @@ import requests
 
 BASE_URL = "https://data.binance.vision/data/spot/monthly"
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+SYMBOLS = [
+    "BCHUSDT"]
 
 KLINE_MONTHS = [
     "2024-01","2024-02","2024-03","2024-04","2024-05","2024-06",
@@ -22,6 +23,7 @@ TRADE_MONTHS = [
 ROOT = Path("binance_data")
 ROOT.mkdir(exist_ok=True)
 
+
 def download_file(url, filepath):
     if filepath.exists():
         print(f"[SKIP] {filepath.name}")
@@ -39,6 +41,7 @@ def download_file(url, filepath):
         for chunk in response.iter_content(chunk_size=1024 * 1024):
             if chunk:
                 f.write(chunk)
+
 
 for symbol in SYMBOLS:
 
