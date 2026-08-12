@@ -1,40 +1,54 @@
 """
-preprocess_klines.py — build the packed 9-byte-per-minute kline dataset
-described in README.md Section 3 ("Kline path").
+preprocess_klines.py — Build the packed BTC SPOT/BTC FUTURES 1-minute kline dataset.
 
-Matches the project's actual layout, where each split already lives in its
-own directory as multiple monthly files, e.g.:
+Final architecture:
+    BTC spot close, BTC futures close
+        -> log(BTC spot), log(BTC futures)
+        -> Q8.24
+        -> packed 9-byte records
 
-    data/training/extracted/BTCUSDT-1m-2024-01.csv
-    data/training/extracted/BTCUSDT-1m-2024-02.csv
-    ...
-    data/training/extracted/ETHUSDT-1m-2024-01.csv
-    ...
+The train/validation/test split is already represented by the input
+directory. This script does not create or reshuffle splits.
 
-Run once per split (training / validation / testing) — the split boundary
-is already the directory, so this script does NOT do its own fractional
-train/val/test split:
+Expected input examples:
+    data/training/extracted/spot/BTCUSDT-1m-2024-01.csv
+    data/training/extracted/futures/BTCUSDT-1m-2024-01.csv
 
-    python3 preprocess_klines.py --indir data/training/extracted   --outdir data/training/processed
-    python3 preprocess_klines.py --indir data/validation/extracted --outdir data/validation/processed
-    python3 preprocess_klines.py --indir data/testing/extracted    --outdir data/testing/processed
+Run once per split:
 
-All monthly files matching --btc-glob / --eth-glob inside --indir are
-discovered, sorted (filenames sort chronologically thanks to the
-YYYY-MM naming), and concatenated before building the continuous
-one-minute grid. Only Open Time and Close are used (Section 1: "Only the
-Close price per bar per symbol is used").
+    python3 preprocess_klines.py \
+        --indir data/training/extracted \
+        --outdir data/training/processed
+
+    python3 preprocess_klines.py \
+        --indir data/validation/extracted \
+        --outdir data/validation/processed
+
+    python3 preprocess_klines.py \
+        --indir data/testing/extracted \
+        --outdir data/testing/processed
+
+Only Open Time and Close are used.
 
 Output:
-    klines.bin        — packed binary, 9 bytes/record:
-                          byte 0    : flags (bit0=BTC valid, bit1=BCH valid, bits2-7=0)
-                          bytes 1-4 : BTC log-price, Q8.24, int32 little-endian
-                          bytes 5-8 : BCH log-price, Q8.24, int32 little-endian
-    kline_metadata.json — record counts, time range, gap statistics, source files
+    klines.bin
+        9 bytes per one-minute record:
 
-A missing bar is written with valid=0 and log-price=0 (placeholder —
-never used downstream; the hardware forward-fills from the last valid
-value, per Section 7, not from this placeholder).
+        byte 0    : flags
+                    bit 0 = BTC spot valid
+                    bit 1 = BTC futures valid
+                    bits 2-7 = 0
+
+        bytes 1-4 : BTC spot log-price, signed Q8.24 int32 LE
+        bytes 5-8 : BTC futures log-price, signed Q8.24 int32 LE
+
+    kline_metadata.json
+        Source files, record counts, time range, gap statistics,
+        quantization overflow statistics, and binary layout.
+
+Missing bars are represented by valid=0 and log-price=0. The placeholder
+value is never treated as a real price by downstream software. Runtime
+forward-fill/gap handling is a separate stage of the final architecture.
 """
 
 import argparse
@@ -44,167 +58,496 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from fixed_point import quantize, INT_BITS_DEFAULT, FRAC_BITS_DEFAULT
+from fixed_point import (
+    quantize,
+    INT_BITS_DEFAULT,
+    FRAC_BITS_DEFAULT,
+)
+
+BAR_MS = 60_000
 
 KLINE_COLUMNS = [
-    "open_time", "open", "high", "low", "close", "volume", "close_time",
-    "quote_asset_volume", "num_trades", "taker_buy_base_vol",
-    "taker_buy_quote_vol", "ignore",
+    "open_time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "close_time",
+    "quote_asset_volume",
+    "num_trades",
+    "taker_buy_base_vol",
+    "taker_buy_quote_vol",
+    "ignore",
 ]
 
-BAR_MS = 60_000  # 1 minute
 
-
-def _normalize_col(name: str) -> str:
+def normalize_col(name: str) -> str:
     return name.strip().lower().replace(" ", "_")
 
 
 def detect_header(path: Path) -> bool:
     with open(path, "r") as f:
         first_token = f.readline().split(",")[0].strip()
+
     try:
         float(first_token)
-        return False  # numeric first cell -> no header
+        return False
     except ValueError:
         return True
 
 
 def discover_files(indir: Path, pattern: str) -> list[Path]:
     files = sorted(indir.glob(pattern))
+
     if not files:
-        raise SystemExit(f"No files matched '{pattern}' in {indir}")
+        raise SystemExit(
+            f"No files matched '{pattern}' in {indir}"
+        )
+
     return files
 
 
 def load_klines_one(path: Path) -> pl.DataFrame:
     has_header = detect_header(path)
+
     if has_header:
         df = pl.read_csv(path)
-        df = df.rename({c: _normalize_col(c) for c in df.columns})
-        df = df.rename({k: v for k, v in
-                         {"opentime": "open_time", "closetime": "close_time"}.items()
-                         if k in df.columns})
-    else:
-        df = pl.read_csv(path, has_header=False, new_columns=KLINE_COLUMNS)
 
-    df = df.select(["open_time", "close"]).with_columns(
+        df = df.rename(
+            {c: normalize_col(c) for c in df.columns}
+        )
+
+        rename_map = {}
+
+        if "opentime" in df.columns:
+            rename_map["opentime"] = "open_time"
+
+        if "closetime" in df.columns:
+            rename_map["closetime"] = "close_time"
+
+        if rename_map:
+            df = df.rename(rename_map)
+
+    else:
+        df = pl.read_csv(
+            path,
+            has_header=False,
+            new_columns=KLINE_COLUMNS,
+        )
+
+    df = df.select(
+        [
+            "open_time",
+            "close",
+        ]
+    ).with_columns(
         pl.col("open_time").cast(pl.Int64),
         pl.col("close").cast(pl.Float64),
     )
-    if df["open_time"].median() > 10 ** 14:
-        df = df.with_columns((pl.col("open_time") // 1000).alias("open_time"))
+
+    if df["open_time"].median() > 10**14:
+        df = df.with_columns(
+            (pl.col("open_time") // 1000).alias("open_time")
+        )
+
     return df
 
 
-def load_klines_dir(indir: Path, pattern: str) -> pl.DataFrame:
+def load_klines_dir(
+    indir: Path,
+    pattern: str,
+) -> pl.DataFrame:
     files = discover_files(indir, pattern)
-    print(f"  {len(files)} file(s): {', '.join(f.name for f in files)}")
-    df = pl.concat([load_klines_one(p) for p in files])
-    return df.sort("open_time").unique(subset=["open_time"], keep="first", maintain_order=True)
+
+    print(
+        f"  {len(files)} file(s): "
+        f"{', '.join(f.name for f in files)}"
+    )
+
+    frames = [
+        load_klines_one(path)
+        for path in files
+    ]
+
+    return (
+        pl.concat(frames)
+        .sort("open_time")
+        .unique(
+            subset=["open_time"],
+            keep="first",
+            maintain_order=True,
+        )
+    )
 
 
-def build_grid(btc: pl.DataFrame, bch: pl.DataFrame) -> pl.DataFrame:
-    t_min = min(btc["open_time"].min(), bch["open_time"].min())
-    t_max = max(btc["open_time"].max(), bch["open_time"].max())
+def build_grid(
+    BTC_spot: pl.DataFrame,
+    BTC_futures: pl.DataFrame,
+) -> pl.DataFrame:
+    t_min = min(
+        BTC_spot["open_time"].min(),
+        BTC_futures["open_time"].min(),
+    )
+
+    t_max = max(
+        BTC_spot["open_time"].max(),
+        BTC_futures["open_time"].max(),
+    )
+
     n = (t_max - t_min) // BAR_MS + 1
-    times = pl.arange(0, n, eager=True) * BAR_MS + t_min
-    return pl.DataFrame({"open_time": times})
+
+    times = (
+        pl.arange(0, n, eager=True) * BAR_MS
+        + t_min
+    )
+
+    return pl.DataFrame(
+        {"open_time": times}
+    )
 
 
-def align_to_grid(grid: pl.DataFrame, df: pl.DataFrame):
-    joined = grid.join(df, on="open_time", how="left")
-    valid = joined["close"].is_not_null().to_numpy()
-    close = joined["close"].fill_null(0.0).to_numpy()
+def align_to_grid(
+    grid: pl.DataFrame,
+    df: pl.DataFrame,
+):
+    joined = grid.join(
+        df,
+        on="open_time",
+        how="left",
+    )
+
+    valid = (
+        joined["close"]
+        .is_not_null()
+        .to_numpy()
+    )
+
+    close = (
+        joined["close"]
+        .fill_null(0.0)
+        .to_numpy()
+    )
+
     return close, valid
 
 
-def max_consecutive_gaps(valid: np.ndarray) -> int:
+def max_consecutive_gaps(
+    valid: np.ndarray,
+) -> int:
     if valid.all():
         return 0
-    inv = ~valid
-    changes = np.flatnonzero(np.diff(np.concatenate(([0], inv.view(np.int8), [0]))))
+
+    invalid = ~valid
+
+    padded = np.concatenate(
+        (
+            np.array([False]),
+            invalid,
+            np.array([False]),
+        )
+    )
+
+    changes = np.flatnonzero(
+        np.diff(padded.astype(np.int8))
+    )
+
     if len(changes) == 0:
         return 0
+
     runs = changes.reshape(-1, 2)
-    return int((runs[:, 1] - runs[:, 0]).max())
+
+    return int(
+        (runs[:, 1] - runs[:, 0]).max()
+    )
 
 
-# No-padding 9-byte record layout, fully vectorized (no per-row Python loop).
-_KLINE_DTYPE = np.dtype({
-    "names": ["flags", "btc_q", "bch_q"],
-    "formats": ["u1", "<i4", "<i4"],
-    "offsets": [0, 1, 5],
-    "itemsize": 9,
-})
+KLINE_DTYPE = np.dtype(
+    {
+        "names": [
+            "flags",
+            "BTC_spot_q",
+            "BTC_futures_q",
+        ],
+        "formats": [
+            "u1",
+            "<i4",
+            "<i4",
+        ],
+        "offsets": [
+            0,
+            1,
+            5,
+        ],
+        "itemsize": 9,
+    }
+)
 
 
-def pack_records(btc_valid, bch_valid, btc_q, bch_q) -> np.ndarray:
-    n = len(btc_valid)
-    rec = np.zeros(n, dtype=_KLINE_DTYPE)
-    rec["flags"] = btc_valid.astype(np.uint8) | (bch_valid.astype(np.uint8) << 1)
-    rec["btc_q"] = btc_q
-    rec["bch_q"] = bch_q
-    return rec
+def pack_records(
+    BTC_spot_valid: np.ndarray,
+    BTC_futures_valid: np.ndarray,
+    BTC_spot_q: np.ndarray,
+    BTC_futures_q: np.ndarray,
+) -> np.ndarray:
+    n = len(BTC_spot_valid)
+
+    records = np.zeros(
+        n,
+        dtype=KLINE_DTYPE,
+    )
+
+    records["flags"] = (
+        BTC_spot_valid.astype(np.uint8)
+        | (
+            BTC_futures_valid.astype(np.uint8)
+            << 1
+        )
+    )
+
+    records["BTC_spot_q"] = BTC_spot_q
+    records["BTC_futures_q"] = BTC_futures_q
+
+    return records
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--indir", required=True, type=Path,
-                     help="Directory holding this split's monthly kline CSVs, "
-                          "e.g. data/training/extracted")
-    ap.add_argument("--outdir", required=True, type=Path)
-    ap.add_argument("--btc-glob", default="BTCUSDT-1m-*.csv")
-    ap.add_argument("--bch-glob", default="BCHUSDT-1m-*.csv")
-    ap.add_argument("--int-bits", type=int, default=INT_BITS_DEFAULT)
-    ap.add_argument("--frac-bits", type=int, default=FRAC_BITS_DEFAULT)
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+    ap.add_argument(
+        "--indir",
+        required=True,
+        type=Path,
+        help="Directory containing spot/ and futures/ subdirectories.",
+    )
+
+    ap.add_argument(
+        "--outdir",
+        required=True,
+        type=Path,
+    )
+
+    ap.add_argument(
+        "--spot-glob",
+        default="BTCUSDT-1m-*.csv",
+    )
+
+    ap.add_argument(
+        "--futures-glob",
+        default="BTCUSDT-1m-*.csv",
+    )
+
+    ap.add_argument(
+        "--int-bits",
+        type=int,
+        default=INT_BITS_DEFAULT,
+    )
+
+    ap.add_argument(
+        "--frac-bits",
+        type=int,
+        default=FRAC_BITS_DEFAULT,
+    )
+
     args = ap.parse_args()
 
-    args.outdir.mkdir(parents=True, exist_ok=True)
+    args.outdir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
-    print(f"Loading BTC files from {args.indir} (pattern: {args.btc_glob})")
-    btc_df = load_klines_dir(args.indir, args.btc_glob)
-    print(f"Loading BCH files from {args.indir} (pattern: {args.bch_glob})")
-    bch_df = load_klines_dir(args.indir, args.bch_glob)
+    print(
+        f"Loading BTC spot files from {args.indir / 'spot'} "
+        f"(pattern: {args.spot_glob})"
+    )
 
-    grid = build_grid(btc_df, bch_df)
+    spot_files = discover_files(
+        args.indir / "spot",
+        args.spot_glob,
+    )
+
+    BTC_spot_df = load_klines_dir(
+        args.indir / "spot",
+        args.spot_glob,
+    )
+
+    print(
+        f"Loading BTC futures files from {args.indir / 'futures'} "
+        f"(pattern: {args.futures_glob})"
+    )
+
+    futures_files = discover_files(
+        args.indir / "futures",
+        args.futures_glob,
+    )
+
+    BTC_futures_df = load_klines_dir(
+        args.indir / "futures",
+        args.futures_glob,
+    )
+
+    grid = build_grid(
+        BTC_spot_df,
+        BTC_futures_df,
+    )
+
     n_bars = grid.height
+
     grid_np = grid["open_time"].to_numpy()
-    t0, t1 = int(grid_np[0]), int(grid_np[-1])
-    print(f"Grid spans {n_bars:,} one-minute bars "
-          f"({pl.Series([t0]).cast(pl.Datetime('ms'))[0]} -> {pl.Series([t1]).cast(pl.Datetime('ms'))[0]})")
 
-    btc_close, btc_valid = align_to_grid(grid, btc_df)
-    bch_close, bch_valid = align_to_grid(grid, bch_df)
+    t0 = int(grid_np[0])
+    t1 = int(grid_np[-1])
 
-    btc_gap_pct = 100 * (~btc_valid).sum() / n_bars
-    bch_gap_pct = 100 * (~bch_valid).sum() / n_bars
-    btc_max_gap = max_consecutive_gaps(btc_valid)
-    bch_max_gap = max_consecutive_gaps(bch_valid)
-    print(f"BTC: {btc_gap_pct:.4f}% missing bars, longest run = {btc_max_gap}")
-    print(f"BCH: {bch_gap_pct:.4f}% missing bars, longest run = {bch_max_gap}")
+    start_dt = pl.from_epoch(
+        pl.Series([t0]),
+        time_unit="ms",
+    )[0]
 
-    with np.errstate(divide="ignore"):
-        btc_log = np.where(btc_valid, np.log(np.where(btc_close > 0, btc_close, 1.0)), 0.0)
-        bch_log = np.where(bch_valid, np.log(np.where(bch_close > 0, bch_close, 1.0)), 0.0)
+    end_dt = pl.from_epoch(
+        pl.Series([t1]),
+        time_unit="ms",
+    )[0]
 
-    btc_q, btc_of = quantize(btc_log, args.int_bits, args.frac_bits)
-    bch_q, bch_of = quantize(bch_log, args.int_bits, args.frac_bits)
-    if btc_of.any() or bch_of.any():
-        print(f"WARNING: quantization overflow — BTC {btc_of.sum()}, BCH {bch_of.sum()} "
-              f"records saturated. Re-check int_bits for this symbol's log-price range.")
+    print(
+        f"Grid spans {n_bars:,} one-minute bars "
+        f"({start_dt} -> {end_dt})"
+    )
 
-    records = pack_records(btc_valid, bch_valid, btc_q, bch_q)
+    BTC_spot_close, BTC_spot_valid = align_to_grid(
+        grid,
+        BTC_spot_df,
+    )
+
+    BTC_futures_close, BTC_futures_valid = align_to_grid(
+        grid,
+        BTC_futures_df,
+    )
+
+    BTC_spot_gap_pct = (
+        100.0 * (~BTC_spot_valid).sum() / n_bars
+    )
+
+    BTC_futures_gap_pct = (
+        100.0 * (~BTC_futures_valid).sum() / n_bars
+    )
+
+    BTC_spot_max_gap = max_consecutive_gaps(
+        BTC_spot_valid
+    )
+
+    BTC_futures_max_gap = max_consecutive_gaps(
+        BTC_futures_valid
+    )
+
+    print(
+        f"BTC Spot: {BTC_spot_gap_pct:.4f}% missing bars, "
+        f"longest run = {BTC_spot_max_gap}"
+    )
+
+    print(
+        f"BTC Futures: {BTC_futures_gap_pct:.4f}% missing bars, "
+        f"longest run = {BTC_futures_max_gap}"
+    )
+
+    with np.errstate(
+        divide="ignore",
+        invalid="ignore",
+    ):
+        BTC_spot_log = np.where(
+            BTC_spot_valid,
+            np.log(
+                np.where(
+                    BTC_spot_close > 0,
+                    BTC_spot_close,
+                    1.0,
+                )
+            ),
+            0.0,
+        )
+
+        BTC_futures_log = np.where(
+            BTC_futures_valid,
+            np.log(
+                np.where(
+                    BTC_futures_close > 0,
+                    BTC_futures_close,
+                    1.0,
+                )
+            ),
+            0.0,
+        )
+
+    BTC_spot_q, BTC_spot_overflow = quantize(
+        BTC_spot_log,
+        args.int_bits,
+        args.frac_bits,
+    )
+
+    BTC_futures_q, BTC_futures_overflow = quantize(
+        BTC_futures_log,
+        args.int_bits,
+        args.frac_bits,
+    )
+
+    BTC_spot_overflow_count = int(
+        BTC_spot_overflow.sum()
+    )
+
+    BTC_futures_overflow_count = int(
+        BTC_futures_overflow.sum()
+    )
+
+    if (
+        BTC_spot_overflow_count
+        or BTC_futures_overflow_count
+    ):
+        print(
+            "WARNING: quantization overflow — "
+            f"BTC_spot {BTC_spot_overflow_count}, "
+            f"BTC_futures {BTC_futures_overflow_count} records saturated."
+        )
+
+    records = pack_records(
+        BTC_spot_valid,
+        BTC_futures_valid,
+        BTC_spot_q,
+        BTC_futures_q,
+    )
+
     out_path = args.outdir / "klines.bin"
-    out_path.write_bytes(records.tobytes())
-    print(f"Wrote {out_path} ({n_bars:,} bars, {records.nbytes:,} bytes)")
+
+    out_path.write_bytes(
+        records.tobytes()
+    )
+
+    print(
+        f"Wrote {out_path} "
+        f"({n_bars:,} bars, "
+        f"{records.nbytes:,} bytes)"
+    )
 
     metadata = {
         "source_dir": str(args.indir),
-        "btc_files": [p.name for p in discover_files(args.indir, args.btc_glob)],
-        "bch_files": [p.name for p in discover_files(args.indir, args.bch_glob)],
+        "BTC_spot_files": [
+            p.name for p in spot_files
+        ],
+        "BTC_futures_files": [
+            p.name for p in futures_files
+        ],
+        "asset_pair": [
+            "BTCUSDT_SPOT",
+            "BTCUSDT_FUTURES",
+        ],
         "format": {
             "record_bytes": 9,
-            "layout": "flags(1B) | btc_log_q8_24(int32 LE) | bch_log_q8_24(int32 LE)",
+            "layout": (
+                "flags(1B) | "
+                "BTC_spot_log_q8_24(int32 LE) | "
+                "BTC_futures_log_q8_24(int32 LE)"
+            ),
             "int_bits": args.int_bits,
             "frac_bits": args.frac_bits,
             "endianness": "little",
@@ -214,19 +557,43 @@ def main():
         "grid_start_ms": t0,
         "grid_end_ms": t1,
         "gap_stats": {
-            "btc_missing_pct": round(float(btc_gap_pct), 6),
-            "bch_missing_pct": round(float(bch_gap_pct), 6),
-            "btc_max_consecutive_gap_bars": btc_max_gap,
-            "bch_max_consecutive_gap_bars": bch_max_gap,
+            "BTC_spot_missing_pct": round(
+                float(BTC_spot_gap_pct),
+                6,
+            ),
+            "BTC_futures_missing_pct": round(
+                float(BTC_futures_gap_pct),
+                6,
+            ),
+            "BTC_spot_max_consecutive_gap_bars": (
+                BTC_spot_max_gap
+            ),
+            "BTC_futures_max_consecutive_gap_bars": (
+                BTC_futures_max_gap
+            ),
         },
-        "quantization_overflows": {"btc": int(btc_of.sum()), "bch": int(bch_of.sum())},
+        "quantization_overflows": {
+            "BTCUSDT_SPOT": BTC_spot_overflow_count,
+            "BTCUSDT_FUTURES": BTC_futures_overflow_count,
+        },
         "file": out_path.name,
         "size_bytes": records.nbytes,
     }
 
-    meta_path = args.outdir / "kline_metadata.json"
-    meta_path.write_text(json.dumps(metadata, indent=2))
-    print(f"Wrote {meta_path}")
+    meta_path = (
+        args.outdir / "kline_metadata.json"
+    )
+
+    meta_path.write_text(
+        json.dumps(
+            metadata,
+            indent=2,
+        )
+    )
+
+    print(
+        f"Wrote {meta_path}"
+    )
 
 
 if __name__ == "__main__":
