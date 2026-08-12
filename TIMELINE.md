@@ -6,26 +6,18 @@ Define the common latency measurement:
 deserialization complete → signal register valid
 Prepare the double-precision Python golden reference
 2. PYTHON / NUMBA
-Complete floating-point reference model
-Implement exact OU prediction
-Implement clipped-EWMA variance
-Implement RSQRT
-Implement z-score
-Implement position FSM
-Implement Q8.24 reference
-Generate golden intermediate vectors
-Validation sweep:
-k
-λ
-entry threshold
-exit threshold
-max_forward_fill_bars
-Baseline comparison
-Sensitivity analysis
-Monte Carlo analysis
-Bootstrap 95% CIs
-Freeze final validation parameters
-Final held-out test
+
+✓ Complete floating-point reference
+✓ Exact OU prediction
+✓ Clipped-EWMA variance
+✓ Mathematical RSQRT
+✓ z-score
+✓ Position FSM
+✓ Q8.24 reference
+✓ Golden intermediate vectors
+✓ Q8.24 precision/error analysis
+✓ Freeze final numerical parameters
+✓ Generate final held-out golden vectorsc
 3. RTL — CORE
 ou_predict.sv
 ou_predict_tb.sv
