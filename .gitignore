@@ -1,2 +1,4 @@
 data/zips
 *.csv
+*.bin
+*.json
