@@ -5,3 +5,5 @@ data/zips
 *.zip
 *.parquet
 *.npz
+*.nbc
+*.nbi
